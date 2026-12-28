@@ -16,7 +16,7 @@ use tokio::{
 };
 use url::Url;
 
-const CLIENT_ID: &str = "PYVtmSHMTGI9oBUs";
+const CLIENT_ID: &str = "eQ3rJHn8BE76TAzk";
 const PORT: u16 = 17893;
 const REDIRECT_URI: &str = "http://localhost:17893/callback";
 const TOKEN_URL: &str = "https://auth.tidal.com/v1/oauth2/token";
