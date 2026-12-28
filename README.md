@@ -2,7 +2,11 @@
 
 An unofficial full-screen terminal player for TIDAL on Windows, written in Rust.
 
-> Not affiliated with or endorsed by TIDAL. You need your own TIDAL subscription.
+> [!IMPORTANT]
+> **This is an unofficial, independent project. It is not made by, affiliated with, endorsed by or supported by TIDAL.**
+> TIDAL and its logo are trademarks of their owner. You need your own TIDAL subscription, and TIDAL's terms apply to your use of its service.
+
+Based on [tidal-cli](https://github.com/lucaperret/tidal-cli) by [Luca Perret](https://github.com/lucaperret).
 
 ## How it works
 
@@ -40,4 +44,10 @@ Your login, queue and settings are in `.tidal-cli` in your user folder. Covers a
 
 ## Credits
 
-Based on [tidal-cli](https://github.com/lucaperret/tidal-cli) by Luca Perret (MIT).
+This project grew out of [tidal-cli](https://github.com/lucaperret/tidal-cli) by [Luca Perret](https://github.com/lucaperret), released under the MIT licence. Its approach to TIDAL's API and login comes from there. Thank you, Luca!
+
+Lyrics: [LRCLIB](https://lrclib.net). Credits: [MusicBrainz](https://musicbrainz.org).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

@@ -2,7 +2,7 @@
 name = "tidal-tui"
 version = "0.1.0"
 edition = "2024"
-description = "A full-screen Tidal player for the terminal"
+description = "An unofficial full-screen terminal player for TIDAL"
 license = "MIT"
 
 [workspace]
