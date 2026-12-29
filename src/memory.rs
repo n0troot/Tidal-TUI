@@ -80,7 +80,7 @@ impl App {
         self.shuffle = m.shuffle;
         self.repeat = *REPEATS.get(m.repeat as usize).unwrap_or(&Repeat::Off);
         self.wave = *WAVES.get(m.wave as usize).unwrap_or(&Wave::Bars);
-        self.stage.scene = *Scene::ALL.get(m.scene as usize).unwrap_or(&Scene::Ring);
+        self.stage.scene = *Scene::ALL.get(m.scene as usize).unwrap_or(&Scene::Turntable);
         self.queue = m.queue;
         if let Some(current) = m.current.filter(|c| *c < self.queue.len()) {
             self.park(current, m.position);

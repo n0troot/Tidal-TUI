@@ -1,14 +1,15 @@
 //! Application state and behaviour. Drawing lives in `ui`.
 
 use crate::{
+    dash::Format,
     api::{Api, Stream},
     art::{Gallery, Loaded},
     audio::{self, PlayId, Player, Source},
     cache::{self, Pages},
-    model::{Card, Item, Kind, Rgb, Track},
+    model::{Card, Item, Kind, Rgb, Track, Ref},
     extras::{Credits, Lyrics, Song},
     motion::Motion,
-    pages::{Page, Route},
+    pages::{Liking, Page, Route},
     remote::{self, same_title},
     scope::{Listener, Spectrum},
     letters::Sharp,
@@ -53,8 +54,10 @@ pub enum Msg {
     Credits(String, Result<Credits, String>),
     /// The rest of a long list that is already playing.
     QueueMore(u64, Vec<Item>),
-    Liked(Vec<String>),
-    LikeFailed(String, bool, String),
+    Format(String, Option<Format>),
+    Liked(Liking, Vec<String>),
+    /// It turned out not to work: what, which, and whether it was liked before.
+    LikeFailed(Liking, String, bool, String),
     Playlists(Result<Vec<Card>, String>),
     Removed(u64, String),
     Notice(String),
@@ -198,6 +201,8 @@ pub struct App {
     confirmed: bool,
     /// What Tidal calls the current track, if that differs from the web service.
     alias: Option<String>,
+    /// The title Tidal last played, and when the current song was asked for.
+    left: (Option<String>, Instant),
     pub playing: bool,
     pub starting: bool,
     /// The current stream is only a preview.
@@ -218,6 +223,11 @@ pub struct App {
     pub shuffle: bool,
     pub repeat: Repeat,
     pub liked: HashSet<String>,
+    /// How songs are stored, by their ids. Nothing means that it is being looked up or unknown.
+    pub formats: std::collections::HashMap<String, Option<Format>>,
+    asking_format: bool,
+    /// The artists in the user's collection.
+    pub followed: HashSet<String>,
     /// Track orders of albums, by album.
     orders: std::collections::HashMap<String, Order>,
     /// The album order for the current track is being looked up, so Tidal still plays the last one.
@@ -349,6 +359,7 @@ impl App {
             external_track: None,
             confirmed: false,
             alias: None,
+            left: (None, Instant::now()),
             playing: false,
             starting: false,
             clipped: false,
@@ -365,6 +376,9 @@ impl App {
             shuffle: false,
             repeat: Repeat::Off,
             liked: HashSet::new(),
+            followed: HashSet::new(),
+            formats: Default::default(),
+            asking_format: false,
             orders: Default::default(),
             finding: false,
             now_playing: false,
@@ -403,8 +417,10 @@ impl App {
         };
         let (api, tx) = (app.api.clone(), app.tx.clone());
         tokio::spawn(async move {
-            if let Ok(ids) = api.liked().await {
-                let _ = tx.send(Msg::Liked(ids));
+            for kind in [Liking::Track, Liking::Artist] {
+                if let Ok(ids) = api.liked(kind).await {
+                    let _ = tx.send(Msg::Liked(kind, ids));
+                }
             }
         });
         app
@@ -504,6 +520,35 @@ impl App {
             let page = api.load(&route, &country).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Ahead(route, page));
         });
+    }
+
+    /// Finds out how the songs are stored that are being looked at, one after another.
+    fn look_up_formats(&mut self) {
+        if self.asking_format {
+            return;
+        }
+        let rested = self.resting.2.elapsed() > Duration::from_millis(300);
+        let selected = if let Some(Item::Track(t)) = self.peek.as_ref().filter(|_| rested && !self.now_playing) { Some(t) } else { None };
+        let wanted = [self.shown(), selected, self.album_sample().filter(|_| !self.now_playing)];
+        let Some(id) = wanted.into_iter().flatten().map(|t| &t.id).find(|id| !self.formats.contains_key(*id)).cloned() else { return };
+        self.asking_format = true;
+        self.formats.insert(id.clone(), None);
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let format = api.format(&id).await.ok();
+            let _ = tx.send(Msg::Format(id, format));
+        });
+    }
+
+    /// The first song of the open album, whose format stands for all of it.
+    pub fn album_sample(&self) -> Option<&Track> {
+        let view = self.view();
+        let first = view.page.sections.iter().flat_map(|s| &s.items).next().filter(|_| matches!(view.route, Route::Album(_)));
+        if let Some(Item::Track(t)) = first { Some(t) } else { None }
+    }
+
+    pub fn format_of(&self, t: &Track) -> Option<&Format> {
+        self.formats.get(&t.id)?.as_ref()
     }
 
     /// Keeps a page for later. An album's also tells its track order, which playing it needs.
@@ -764,6 +809,7 @@ impl App {
 
     fn start(&mut self, index: usize, playlist: Option<(String, Order)>) {
         let Some(track) = self.queue.get(index).cloned() else { return };
+        self.left.1 = Instant::now();
         self.current = Some(index);
         (self.parked, self.resume_at) = (None, None);
         self.external = None;
@@ -1106,7 +1152,13 @@ impl App {
             same_title(&t.title, &s.title) && (s.duration <= 0.0 || off <= 3.0 || (off <= 20.0 && by_same(t)))
         };
         let remaining = self.duration - self.played();
+        // While it loads a song, Tidal still tells about the one before.
+        let wanted = self.track().is_some_and(is) || self.alias.as_ref() == Some(&s.title);
+        if self.starting && !wanted && self.left.1.elapsed() < Duration::from_secs(12) && (!s.playing || self.left.0.as_ref().is_some_and(|t| same_title(t, &s.title))) {
+            return;
+        }
         self.starting = false;
+        self.left.0 = Some(s.title.clone());
 
         if let Some((index, since)) = self.expected {
             if is(&self.queue[index]) {
@@ -1376,12 +1428,16 @@ impl App {
                 }
                 self.queue_edited();
             }
-            Msg::Liked(ids) => self.liked.extend(ids),
-            Msg::LikeFailed(id, was_liked, why) => {
+            Msg::Format(id, format) => {
+                self.asking_format = false;
+                self.formats.insert(id, format);
+            }
+            Msg::Liked(kind, ids) => self.likes(kind).extend(ids),
+            Msg::LikeFailed(kind, id, was_liked, why) => {
                 if was_liked {
-                    self.liked.insert(id);
+                    self.likes(kind).insert(id);
                 } else {
-                    self.liked.remove(&id);
+                    self.likes(kind).remove(&id);
                 }
                 self.notify(why, true);
             }
@@ -1447,6 +1503,9 @@ impl App {
     pub fn tick(&mut self) {
         self.doze();
         self.look_ahead();
+        if !cfg!(test) {
+            self.look_up_formats();
+        }
         self.stage.open &= self.now_playing;
         if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > Duration::from_secs(4)) {
             self.toast = None;
@@ -1719,20 +1778,52 @@ impl App {
     }
 
     fn toggle_like(&mut self) {
-        let Some(track) = self.selected_track() else { return };
-        let was = self.liked.contains(&track.id);
-        if was {
-            self.liked.remove(&track.id);
-        } else {
-            self.liked.insert(track.id.clone());
+        if let Some(artist) = self.selected_artist() {
+            return self.like(Liking::Artist, artist);
         }
-        self.notify(if was { "Removed from your tracks" } else { "Added to your tracks" }, false);
+        match self.selected_track() {
+            Some(t) => self.like(Liking::Track, Ref { id: t.id, name: t.title }),
+            None => self.notify("Only songs and artists can be liked here", false),
+        }
+    }
+
+    fn likes(&mut self, kind: Liking) -> &mut HashSet<String> {
+        if kind == Liking::Artist { &mut self.followed } else { &mut self.liked }
+    }
+
+    /// Adds something to the user's collection, or takes it out again.
+    fn like(&mut self, kind: Liking, what: Ref) {
+        let was = !self.likes(kind).insert(what.id.clone());
+        if was {
+            self.likes(kind).remove(&what.id);
+        }
+        self.notify(if was { format!("Removed {} from your {}", what.name, kind.name()) } else { format!("Added {} to your {}", what.name, kind.name()) }, false);
         let (api, tx) = (self.api.clone(), self.tx.clone());
         tokio::spawn(async move {
-            if let Err(e) = api.set_liked(&track.id, !was).await {
-                let _ = tx.send(Msg::LikeFailed(track.id, was, format!("{e:#}")));
+            if let Err(e) = api.set_liked(kind, &what.id, !was).await {
+                let _ = tx.send(Msg::LikeFailed(kind, what.id, was, format!("{e:#}")));
             }
         });
+    }
+
+    fn selected_artist(&self) -> Option<Ref> {
+        match self.view().page.item(self.view().selected) {
+            Some(Item::Card(c)) if !self.now_playing && c.kind == Kind::Artist => Some(Ref { id: c.id.clone(), name: c.title.clone() }),
+            _ => None,
+        }
+    }
+
+    /// Likes the selected artist, or else the one whose page or song this is.
+    fn toggle_like_artist(&mut self) {
+        let header = self.view().page.header.as_ref().filter(|h| !self.now_playing && h.kind == Kind::Artist);
+        let artist = self
+            .selected_artist()
+            .or_else(|| header.map(|h| Ref { id: h.id.clone(), name: h.title.clone() }))
+            .or_else(|| self.selected_track()?.artists.into_iter().next());
+        match artist {
+            Some(a) => self.like(Liking::Artist, a),
+            None => self.notify("Pick an artist or a song first", false),
+        }
     }
 
     fn open_add_to(&mut self) {
@@ -1906,6 +1997,7 @@ impl App {
             KeyCode::Char('s') => self.toggle_shuffle(),
             KeyCode::Char('r') => self.cycle_repeat(),
             KeyCode::Char('f') => self.toggle_like(),
+            KeyCode::Char('F') => self.toggle_like_artist(),
             KeyCode::Char('p') => self.open_add_to(),
             KeyCode::Char('R') => self.start_radio(),
             KeyCode::Char('A') => self.open_related(true),
@@ -2135,7 +2227,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{auth::Auth, model::Ref, pages::Section, remote::{Command, Snapshot}};
+    use crate::{auth::Auth, pages::Section, remote::{Command, Snapshot}};
 
     fn track(n: u64, album: &str) -> Track {
         Track {
@@ -2240,6 +2332,32 @@ mod tests {
         press(&mut app, &[KeyCode::Char('/'), KeyCode::End]);
         press(&mut app, &word("s"));
         assert_eq!(app.query, "queens");
+    }
+
+    #[tokio::test]
+    async fn likes_songs_and_artists() {
+        let (mut app, _sent) = app(vec![]);
+        let artist = |id: &str| Card { kind: Kind::Artist, id: id.into(), title: id.to_uppercase(), subtitle: String::new(), cover: None, release: None };
+        let mut song = track(1, "a");
+        song.artists = vec![Ref { id: "x".into(), name: "X".into() }];
+        let items = vec![Item::Track(song.clone()), Item::Card(artist("y"))];
+        app.view_mut().page = Page { sections: vec![Section { items, ..Default::default() }], ..Default::default() };
+        let press = |app: &mut App, c| app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        press(&mut app, 'f');
+        press(&mut app, 'F');
+        assert!(app.liked.contains(&song.id) && app.followed.contains("x"));
+        app.view_mut().selected = 1;
+        press(&mut app, 'f');
+        assert!(app.followed.contains("y"));
+        press(&mut app, 'F');
+        assert!(!app.followed.contains("y"));
+        // On an artist's page it is about that artist, whatever song is selected.
+        app.view_mut().selected = 0;
+        app.view_mut().page.header = Some(artist("z"));
+        press(&mut app, 'F');
+        assert!(app.followed.contains("z") && app.followed.contains("x"));
+        app.on_msg(Msg::LikeFailed(Liking::Artist, "z".into(), false, "no".into()));
+        assert!(!app.followed.contains("z"));
     }
 
     #[tokio::test]
@@ -2416,6 +2534,20 @@ mod tests {
         report(&mut app, &q[1], q[1].secs - 8.0, true);
         report(&mut app, &track(2, "b"), 0.1, true); // blended into Tidal's next song
         assert_eq!((opened(&sent), app.current), (vec!["c song 1".to_string()], Some(2)));
+    }
+
+    #[tokio::test]
+    async fn the_song_before_does_not_come_back_while_the_next_one_loads() {
+        let old = track(1, "a");
+        let (mut app, _sent) = app(vec![old.clone()]);
+        report(&mut app, &old, 30.0, true);
+        app.play_queue(vec![track(5, "b")], 0, None);
+        for playing in [true, false] {
+            report(&mut app, &old, 31.0, playing);
+            assert!(app.starting && app.shown().unwrap().id == "b5");
+        }
+        report(&mut app, &track(5, "b"), 0.5, true);
+        assert!(!app.starting && app.playing && app.shown().unwrap().id == "b5");
     }
 
     #[tokio::test]

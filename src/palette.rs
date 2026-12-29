@@ -114,6 +114,7 @@ fn entries(app: &App) -> Vec<Entry> {
     add("≡", "Show lyrics", "v l", Act::Panel(Panel::Lyrics));
     add("≡", "Show credits", "v i", Act::Panel(Panel::Credits));
     add("♥", "Add song to or remove from your tracks", "f", key('f'));
+    add("♥", "Add artist to or remove from your artists", "F", key('F'));
     add("+", "Add song to a playlist", "p", key('p'));
     add("→", "Go to the song's album", "L", key('L'));
     add("→", "Go to the song's artist", "A", key('A'));

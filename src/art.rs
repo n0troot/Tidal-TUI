@@ -30,14 +30,31 @@ pub enum Art {
     Blocks(Vec<(Rgb, Rgb)>, u16),
 }
 
+/// A small copy of a cover, for drawing it while it moves.
+pub struct Thumb(Vec<Rgb>);
+
+impl Thumb {
+    const SIDE: u32 = 40;
+
+    fn new(image: &DynamicImage) -> Self {
+        Self(image.resize_exact(Self::SIDE, Self::SIDE, FilterType::Triangle).to_rgb8().pixels().map(|p| p.0.into()).collect())
+    }
+
+    /// The colour at a place from (0, 0) to (1, 1).
+    pub fn at(&self, x: f32, y: f32) -> Rgb {
+        let spot = |v: f32| ((v * Self::SIDE as f32) as usize).min(Self::SIDE as usize - 1);
+        self.0[spot(y) * Self::SIDE as usize + spot(x)]
+    }
+}
+
 pub struct Loaded {
     key: Key,
-    art: Option<(Art, Rgb)>,
+    art: Option<(Art, Rgb, Thumb)>,
 }
 
 enum Slot {
     Loading,
-    Ready(Art, Rgb),
+    Ready(Art, Rgb, Thumb),
     Failed(Instant),
 }
 
@@ -87,10 +104,22 @@ impl Gallery {
 
     pub fn receive(&mut self, loaded: Loaded) {
         let slot = match loaded.art {
-            Some((art, accent)) => Slot::Ready(art, accent),
+            Some((art, accent, thumb)) => Slot::Ready(art, accent, thumb),
             None => Slot::Failed(Instant::now()),
         };
         self.slots.insert(loaded.key, (slot, self.frame));
+    }
+
+    /// A small copy of a cover, which is fetched at this size if necessary.
+    pub fn prepare(&mut self, url: &str, w: u16, h: u16) {
+        self.get(url, w, h);
+    }
+
+    pub fn thumb(&self, url: &str, w: u16, h: u16) -> Option<&Thumb> {
+        match &self.slots.get(&(url.to_string(), w, h))?.0 {
+            Slot::Ready(_, _, thumb) => Some(thumb),
+            _ => None,
+        }
     }
 
     fn get(&mut self, url: &str, w: u16, h: u16) -> Option<(&Art, Rgb)> {
@@ -109,7 +138,7 @@ impl Gallery {
         let slot = self.slots.get_mut(&key)?;
         slot.1 = self.frame;
         match &slot.0 {
-            Slot::Ready(art, accent) => Some((art, *accent)),
+            Slot::Ready(art, accent, _) => Some((art, *accent)),
             _ => None,
         }
     }
@@ -166,14 +195,14 @@ pub fn rgb(c: Rgb) -> Color {
     Color::Rgb(c.0, c.1, c.2)
 }
 
-async fn fetch(http: reqwest::Client, picker: Picker, key: &Key) -> Option<(Art, Rgb)> {
+async fn fetch(http: reqwest::Client, picker: Picker, key: &Key) -> Option<(Art, Rgb, Thumb)> {
     let (url, w, h) = key.clone();
     let file = cache::cover_file(&url);
     let from = file.clone();
     let again = picker.clone();
     let kept = tokio::task::spawn_blocking(move || {
         let image = image::load_from_memory(&std::fs::read(from?).ok()?).ok()?;
-        Some((render(&again, &image, w, h)?, accent(&image)))
+        Some((render(&again, &image, w, h)?, accent(&image), Thumb::new(&image)))
     });
     if let Some(art) = kept.await.ok().flatten() {
         return Some(art);
@@ -182,7 +211,7 @@ async fn fetch(http: reqwest::Client, picker: Picker, key: &Key) -> Option<(Art,
     let bytes = res.bytes().await.ok()?;
     tokio::task::spawn_blocking(move || {
         let image = image::load_from_memory(&bytes).ok()?;
-        let art = (render(&picker, &image, w, h)?, accent(&image));
+        let art = (render(&picker, &image, w, h)?, accent(&image), Thumb::new(&image));
         if let Some(file) = file {
             cache::write(&file, &bytes);
         }
@@ -262,7 +291,7 @@ mod tests {
         let mut gallery = Gallery::new(reqwest::Client::new(), picker.clone(), tx);
         for url in ["a", "b"] {
             let art = render(&picker, &image, 4, 2).unwrap();
-            gallery.receive(Loaded { key: (url.into(), 4, 2), art: Some((art, (1, 2, 3))) });
+            gallery.receive(Loaded { key: (url.into(), 4, 2), art: Some((art, (1, 2, 3), Thumb::new(&image))) });
         }
         let screen = Rect::new(0, 0, 20, 6);
         let mut next = Buffer::empty(screen);
@@ -282,7 +311,7 @@ mod tests {
         let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 64, image::Rgb([200, 0, 0])));
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let mut gallery = Gallery::new(reqwest::Client::new(), picker.clone(), tx);
-        gallery.receive(Loaded { key: ("a".into(), 4, 2), art: Some((render(&picker, &image, 4, 2).unwrap(), (1, 2, 3))) });
+        gallery.receive(Loaded { key: ("a".into(), 4, 2), art: Some((render(&picker, &image, 4, 2).unwrap(), (1, 2, 3), Thumb::new(&image))) });
         let screen = Rect::new(0, 0, 8, 4);
         let mut frame = |background: u8| {
             let mut buf = Buffer::empty(screen);

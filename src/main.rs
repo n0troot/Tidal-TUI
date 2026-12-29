@@ -5,6 +5,7 @@ mod audio;
 mod auth;
 mod cache;
 mod dash;
+mod deck;
 mod extras;
 mod memory;
 mod letters;
@@ -124,6 +125,27 @@ async fn main() -> Result<()> {
     result
 }
 
+/// Windows usually wakes programs only every 15.6 ms, which makes motion uneven. This asks for
+/// more exact timing, and only while something moves, as it costs power.
+struct FineClock(bool);
+
+impl FineClock {
+    fn set(&mut self, on: bool) {
+        use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+        if self.0 != on {
+            self.0 = on;
+            // SAFETY: plain calls without pointers; each begin is matched by an end.
+            unsafe { if on { timeBeginPeriod(1) } else { timeEndPeriod(1) } };
+        }
+    }
+}
+
+impl Drop for FineClock {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
     api: api::Api,
@@ -163,6 +185,7 @@ async fn run(
     // How long the terminal took over the last frame; a slow one gets fewer.
     let mut took = Duration::ZERO;
 
+    let mut clock = FineClock(false);
     let mut input = EventStream::new();
     let mut frame = tokio::time::interval(Duration::from_millis(16));
     frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -179,6 +202,7 @@ async fn run(
             Some(e) = audio_events.recv() => { app.on_audio(e); dirty = true; }
             _ = frame.tick() => {
                 app.tick();
+                clock.set(app.pace() <= 2);
                 idle += 1;
                 if saved_at.elapsed() > Duration::from_secs(10) {
                     saved_at = Instant::now();

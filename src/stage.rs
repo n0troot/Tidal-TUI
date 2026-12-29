@@ -2,6 +2,7 @@
 
 use crate::{
     art::rgb,
+    deck::Deck,
     letters::Sharp,
     model::Rgb,
     motion::{BASE, ease, hue_shift, mix},
@@ -12,31 +13,32 @@ use ratatui::{
     layout::Rect,
 };
 use std::{
-    collections::VecDeque,
-    f32::consts::{PI, TAU},
+    f32::consts::TAU,
     time::Instant,
 };
 
 pub const BANDS: usize = 64;
-const RIDGES: usize = 17;
+/// How many mountain ranges there are, and how many peaks each has.
+const RANGES: usize = 5;
+const PEAKS: usize = 13;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Scene {
-    Ring,
+    Turntable,
     Nebula,
     Warp,
-    Ridges,
+    Mountains,
 }
 
 impl Scene {
-    pub const ALL: [Scene; 4] = [Scene::Ring, Scene::Nebula, Scene::Warp, Scene::Ridges];
+    pub const ALL: [Scene; 4] = [Scene::Turntable, Scene::Nebula, Scene::Warp, Scene::Mountains];
 
     pub fn name(self) -> &'static str {
         match self {
-            Scene::Ring => "Ring",
+            Scene::Turntable => "Turntable",
             Scene::Nebula => "Nebula",
             Scene::Warp => "Warp",
-            Scene::Ridges => "Ridges",
+            Scene::Mountains => "Mountains",
         }
     }
     pub fn next(self) -> Self {
@@ -55,9 +57,9 @@ pub struct Stage {
     /// Runs like time, but faster while the music is strong.
     flow: f32,
     last: Instant,
-    /// Recent spectra, newest first.
-    history: VecDeque<Vec<f32>>,
-    pushed: Instant,
+    /// The heights of the peaks, nearest range first.
+    ranges: [[f32; PEAKS]; RANGES],
+    pub deck: Deck,
     pub letters: Letters,
     pub sharp: Sharp,
 }
@@ -67,13 +69,13 @@ impl Stage {
         let now = Instant::now();
         Self {
             open: false,
-            scene: Scene::Ring,
+            scene: Scene::Turntable,
             since: now,
             touched: now,
             flow: 0.0,
             last: now,
-            history: VecDeque::new(),
-            pushed: now,
+            ranges: [[0.0; PEAKS]; RANGES],
+            deck: Deck::default(),
             letters: Letters::default(),
             sharp: Sharp::default(),
         }
@@ -93,31 +95,33 @@ impl Stage {
         }
         let level = bars.iter().sum::<f32>() / bars.len().max(1) as f32;
         self.flow += dt * (0.25 + 1.3 * level + 1.6 * pulse);
-        if self.pushed.elapsed().as_millis() >= 60 || self.history.is_empty() {
-            self.pushed = Instant::now();
-            self.history.push_front(bars.to_vec());
-            self.history.truncate(RIDGES);
+        for (layer, peaks) in self.ranges.iter_mut().enumerate() {
+            let slower = 1.0 + layer as f32 * 1.1;
+            for (i, peak) in peaks.iter_mut().enumerate() {
+                let part = bars.len() * i / PEAKS..(bars.len() * (i + 1) / PEAKS).max(1).min(bars.len());
+                let loud = bars.get(part).filter(|b| !b.is_empty()).map_or(0.0, |b| b.iter().sum::<f32>() / b.len() as f32);
+                let rate = if loud > *peak { 11.0 } else { 3.2 } / slower;
+                *peak += (loud - *peak) * (1.0 - (-dt * rate).exp());
+            }
         }
     }
 
     pub fn paint(&self, canvas: &mut Canvas, look: &Look) {
         match self.scene {
-            Scene::Ring => ring(canvas, look, self.flow),
+            // Drawn by the deck itself, as it needs finer dots.
+            Scene::Turntable => {}
             Scene::Nebula => nebula(canvas, look, self.flow),
             Scene::Warp => warp(canvas, look, self.flow),
-            Scene::Ridges => ridges(canvas, look, &self.history),
+            Scene::Mountains => mountains(canvas, look, &self.ranges, self.flow),
         }
     }
 }
 
 /// What the scenes are drawn from.
-pub struct Look<'a> {
+pub struct Look {
     pub accent: Rgb,
     pub tint: Rgb,
-    pub bars: &'a [f32],
     pub pulse: f32,
-    /// The ring's centre and radius in pixels.
-    pub ring: (f32, f32, f32),
 }
 
 /// Pixels that are as wide as a character and half as tall, so roughly square.
@@ -204,14 +208,6 @@ fn hash(n: u32) -> f32 {
     (n ^ (n >> 16)) as f32 / u32::MAX as f32
 }
 
-/// The level at a place from 0 (low notes) to 1 (high notes), without steps between bars.
-fn level(bars: &[f32], at: f32) -> f32 {
-    let Some(last) = bars.len().checked_sub(1) else { return 0.0 };
-    let x = at.clamp(0.0, 1.0) * last as f32;
-    let (i, t) = (x as usize, x.fract());
-    bars[i] + (bars[(i + 1).min(last)] - bars[i]) * t
-}
-
 /// Thick coloured smoke, folding into itself.
 fn nebula(canvas: &mut Canvas, look: &Look, t: f32) {
     let other = hue_shift(look.accent, 0.16);
@@ -259,68 +255,76 @@ fn warp(canvas: &mut Canvas, look: &Look, t: f32) {
     }
 }
 
-/// The spectrum wrapped around the cover, low notes at the bottom.
-fn ring(canvas: &mut Canvas, look: &Look, t: f32) {
-    let other = hue_shift(look.accent, 0.16);
-    let (cx, cy, r) = look.ring;
-    let spokes = (r * 1.5).clamp(16.0, 64.0).floor();
+/// Mountains, one behind the other. Every peak belongs to a part of the sound, from the lowest
+/// notes on the left to the highest on the right, and is as high as that part is loud. The ones
+/// further away follow more slowly, like an echo.
+fn mountains(canvas: &mut Canvas, look: &Look, ranges: &[[f32; PEAKS]; RANGES], t: f32) {
+    let (w, h) = (canvas.w as f32, canvas.h as f32);
+    let far = hue_shift(look.accent, 0.12);
+    let (night, dawn) = (mix(BASE, look.tint, 0.30), mix(look.accent, look.tint, 0.45));
+    let horizon = h * 0.74;
+    // In steps, as every change of the sky means sending all of it to the terminal.
+    let glow = 0.42 + 0.22 * (look.pulse * 4.0).round() / 4.0;
     canvas.each(|x, y| {
-        let (dx, dy) = (x - cx, y - cy);
-        let d = (dx * dx + dy * dy).sqrt();
-        let turn = dx.abs().atan2(dy) / PI;
-        let swirl = ((dy.atan2(dx) * 3.0 + d * 0.06 - t * 0.9).sin() * 0.5 + 0.5) * 0.22;
-        let halo = (-(d - r).max(0.0) / (r * (0.55 + 0.6 * look.pulse))).exp();
-        let back = mix(mix(BASE, look.tint, 0.18), look.accent, halo * (0.20 + 0.40 * look.pulse) + swirl * (-d / (r * 4.0)).exp());
-        let spoke = turn * spokes;
-        let reach = level(look.bars, (spoke.floor() + 0.5) / spokes * 0.92);
-        let (from, to) = (r + 1.5, r + 2.5 + reach * r * 0.95);
-        let color = mix(look.accent, other, turn);
-        if d >= from && d < to + 1.0 {
-            // Smooth along the spoke's end and sides.
-            let side = ((0.5 - (spoke.fract() - 0.5).abs()) * PI * d / spokes - 0.25).clamp(0.0, 1.0);
-            let end = (to + 1.0 - d).min(1.0);
-            let tip = ((d - from) / (r * 0.95)).clamp(0.0, 1.0);
-            return mix(back, mix(color, (255, 255, 255), 0.15 + 0.6 * tip), side * end);
-        }
-        let rim = 1.0 - ((d - r).abs() / 1.1).min(1.0);
-        mix(back, mix(color, (255, 255, 255), 0.5 * look.pulse), rim * 0.9)
+        // Light behind the mountains, stronger on the beat.
+        let side = ((x / w - 0.5) * 1.5).powi(2);
+        let light = (y / horizon).clamp(0.0, 1.0).powi(3) * (1.0 - side).max(0.25);
+        mix(night, dawn, light * glow)
     });
-}
-
-/// The last moments of sound as a range of hills, the newest in front.
-fn ridges(canvas: &mut Canvas, look: &Look, history: &VecDeque<Vec<f32>>) {
-    let other = hue_shift(look.accent, 0.2);
-    let (w, h) = (canvas.w, canvas.h as f32);
-    canvas.each(|_, y| mix(mix(BASE, look.tint, 0.5), BASE, y / h * 1.6));
-    let (top, bottom) = (h * 0.50, h * 0.93);
-    for line in (0..RIDGES).rev() {
-        let near = 1.0 - line as f32 / (RIDGES - 1) as f32;
-        // Rows get closer together with distance.
-        let base = top + (bottom - top) * near.powf(1.35);
-        let bars = history.get(line).map_or(&[][..], Vec::as_slice);
-        let width = 0.55 + 0.45 * near;
-        let color = mix(mix(other, look.accent, near), (255, 255, 255), near.powi(6) * 0.6);
-        let mut before: Option<f32> = None;
-        for x in 0..w {
-            let across = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
-            let inside = (1.0 - (across / width).abs()).max(0.0);
-            if inside == 0.0 {
-                before = None;
-                continue;
+    for i in 0..(canvas.w * canvas.h / 190) as u32 {
+        let (x, y) = (hash(i * 5 + 1) * w, hash(i * 5 + 2).powf(1.4) * h * 0.55);
+        let twinkle = 0.5 + 0.5 * (t * 1.3 + hash(i * 5 + 3) * TAU).sin();
+        canvas.blend(x as i32, y as i32, (255, 255, 255), (0.10 + 0.45 * hash(i * 5 + 4) * twinkle) * (1.0 - y / (h * 0.6)));
+    }
+    for (layer, peaks) in ranges.iter().enumerate().rev() {
+        let near = 1.0 - layer as f32 / (RANGES - 1) as f32;
+        let foot = h * (0.70 + 0.32 * near);
+        let tall = h * (0.36 + 0.14 * near);
+        let seed = layer as u32 * 977;
+        let rock = mix(mix(mix(far, dawn, 0.35), night, 0.30), mix(BASE, look.tint, 0.22), near.powf(0.8));
+        let lit = mix(rock, mix(look.accent, (255, 255, 255), 0.35), 0.20 + 0.16 * near);
+        let snow = mix(mix(far, (255, 255, 255), 0.72), dawn, 0.35 * (1.0 - near));
+        // Rough edges that belong to the rock, so they stay where they are.
+        let rough = |x: f32, fine: f32, salt: u32| {
+            let x = x * fine;
+            let (i, f) = (x.floor(), x.fract());
+            let (a, b) = (hash(seed + salt + i as u32), hash(seed + salt + i as u32 + 1));
+            (a + (b - a) * f) * 2.0 - 1.0
+        };
+        for px in 0..canvas.w {
+            let x = (px as f32 + 0.5) / w;
+            // The highest slope at this place, and how far along its peak's width it is.
+            let (mut height, mut top, mut side) = (0.0f32, 0.0f32, 0.0f32);
+            for (i, level) in peaks.iter().enumerate() {
+                let shift = (hash(seed + i as u32 * 3) - 0.5) * 0.7;
+                let center = (i as f32 + 0.5 + shift + 0.5 * (layer % 2) as f32) / PEAKS as f32;
+                let width = (1.05 + 0.75 * hash(seed + i as u32 * 3 + 1)) / PEAKS as f32;
+                let peak = 0.10 + 0.05 * hash(seed + i as u32 * 3 + 2) + (0.95 + 0.4 * hash(seed + i as u32 * 7 + 5)) * level.powf(1.5);
+                let off = (x - center) / width;
+                let slope = peak * (1.0 - off.abs()).max(0.0).powf(1.15);
+                if slope > height {
+                    (height, top, side) = (slope, peak, off);
+                }
             }
-            let hill = (inside * PI / 2.0).sin().powi(2);
-            let tall = level(bars, (1.0 - inside) * 0.95) * hill * h * 0.24 * (0.35 + 0.65 * near);
-            let y = base - tall;
-            // What's behind a hill stays hidden.
-            for below in y as i32..=base as i32 + 1 {
-                canvas.blend(x as i32, below, BASE, 0.94);
+            height += (rough(x, 46.0, 100) * 0.05 + rough(x, 110.0, 300) * 0.03) * (0.35 + height);
+            let edge = foot - (height + 0.03).max(0.0) * tall;
+            for py in edge.max(0.0) as i32..canvas.h as i32 {
+                let below = (py as f32 + 0.5 - edge) / tall;
+                let zigzag = rough(py as f32 / h + layer as f32, 24.0, 500) * 0.10 * (below * 6.0).min(1.0);
+                let sunny = side < zigzag;
+                // Snow covers the upper part of a high peak, further down in the gullies.
+                let cap = top * (0.66 + 0.16 * rough(x, 75.0, 700));
+                let color = if height - below > cap && top > 0.32 {
+                    if sunny { snow } else { mix(snow, rock, 0.55) }
+                } else if sunny {
+                    mix(lit, rock, (below * 1.8).min(1.0))
+                } else {
+                    rock
+                };
+                // Mist gathers at the foot of each range.
+                let mist = ((py as f32 - foot + tall * 0.30) / (tall * 0.5)).clamp(0.0, 1.0) * 0.42 * (1.0 - near);
+                canvas.blend(px as i32, py, mix(color, dawn, mist), (py as f32 + 1.0 - edge).clamp(0.0, 1.0));
             }
-            let from = before.unwrap_or(y);
-            let light = (0.18 + 0.82 * near) * (inside * 6.0).min(1.0);
-            for spot in from.min(y) as i32..=from.max(y) as i32 {
-                canvas.blend(x as i32, spot, color, light);
-            }
-            before = Some(y);
         }
     }
 }
@@ -458,14 +462,14 @@ mod tests {
         let mut stage = Stage::new();
         for (w, h) in [(1, 1), (70, 18), (201, 60)] {
             let area = Rect::new(0, 0, w, h);
-            for scene in Scene::ALL {
+            for scene in Scene::ALL.into_iter().skip(1) {
                 stage.show(scene);
                 let mut draw = |bars: &[f32], pulse: f32| {
-                    stage.history.clear();
+                    stage.last = Instant::now() - std::time::Duration::from_millis(200);
                     stage.step(bars, pulse, false);
                     stage.flow = 1.0;
                     let mut canvas = Canvas::new(area);
-                    let look = Look { accent: (250, 90, 60), tint: (40, 50, 80), bars, pulse, ring: (w as f32 / 2.0, h as f32, h as f32 * 0.4) };
+                    let look = Look { accent: (250, 90, 60), tint: (40, 50, 80), pulse };
                     stage.paint(&mut canvas, &look);
                     canvas.shade(canvas.h.saturating_sub(5), 0.7);
                     let mut buf = Buffer::empty(area);

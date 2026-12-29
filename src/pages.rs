@@ -76,6 +76,29 @@ fn only(items: Vec<Item>, kind: Kind) -> Vec<Item> {
     items.into_iter().filter(|i| matches!(i, Item::Card(c) if c.kind == kind)).collect()
 }
 
+/// What can be liked.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Liking {
+    Track,
+    Artist,
+}
+
+impl Liking {
+    fn path(self) -> &'static str {
+        match self {
+            Liking::Track => "/userCollectionTracks/me/relationships/items",
+            Liking::Artist => "/userCollectionArtists/me/relationships/items",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Liking::Track => "tracks",
+            Liking::Artist => "artists",
+        }
+    }
+}
+
 impl Api {
     /// Fetches a list, retrying when Tidal briefly answers with nothing (a known quirk).
     async fn list(&self, path: &str, query: &[(&str, &str)]) -> Result<(Vec<Item>, Option<String>)> {
@@ -312,9 +335,9 @@ impl Api {
         Ok(items.into_iter().filter_map(|i| if let Item::Card(c) = i { Some(c) } else { None }).collect())
     }
 
-    /// Ids of everything in the user's track collection.
-    pub async fn liked(&self) -> Result<Vec<String>> {
-        let mut json = self.get("/userCollectionTracks/me/relationships/items", &[]).await?;
+    /// Ids of everything in the user's collection of tracks or artists.
+    pub async fn liked(&self, kind: Liking) -> Result<Vec<String>> {
+        let mut json = self.get(kind.path(), &[]).await?;
         let mut ids = Vec::new();
         for _ in 0..100 {
             ids.extend(json["data"].as_array().into_iter().flatten().filter_map(|t| Some(t["id"].as_str()?.to_string())));
@@ -324,10 +347,10 @@ impl Api {
         Ok(ids)
     }
 
-    pub async fn set_liked(&self, track: &str, liked: bool) -> Result<()> {
+    pub async fn set_liked(&self, kind: Liking, id: &str, liked: bool) -> Result<()> {
         let method = if liked { Method::POST } else { Method::DELETE };
-        let body = json!({"data": [{"type": "tracks", "id": track}]});
-        self.send(method, "/userCollectionTracks/me/relationships/items", &[], Some(&body)).await.map(|_| ())
+        let body = json!({"data": [{"type": kind.name(), "id": id}]});
+        self.send(method, kind.path(), &[], Some(&body)).await.map(|_| ())
     }
 
     pub async fn add_to_playlist(&self, playlist: &str, track: &str) -> Result<()> {

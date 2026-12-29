@@ -6,6 +6,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Style},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use std::time::{Duration, Instant};
 
 pub const BASE: Rgb = (9, 9, 12);
@@ -53,6 +54,9 @@ pub struct Motion {
     /// Bass level right now, 0 to 1.
     pub pulse: f32,
     busy_until: Instant,
+    choice: std::cell::RefCell<(String, usize, Instant)>,
+    /// When something endless on screen moves next. Set while drawing.
+    wake: std::cell::Cell<Option<Instant>>,
 }
 
 fn glide(from: &mut f32, to: f32, amount: f32) {
@@ -87,6 +91,8 @@ impl Motion {
             now_playing: None,
             pulse: 0.0,
             busy_until: now + Duration::from_secs_f32(SPLASH + 0.5),
+            choice: std::cell::RefCell::new((String::new(), 0, now)),
+            wake: std::cell::Cell::new(None),
         }
     }
 
@@ -96,7 +102,80 @@ impl Motion {
     }
 
     pub fn busy(&self) -> bool {
-        !self.calm && Instant::now() < self.busy_until
+        let now = Instant::now();
+        !self.calm && (now < self.busy_until || self.wake.get().is_some_and(|w| w <= now))
+    }
+
+    /// Asks for a frame in this many seconds, for something that has to move then.
+    pub fn wake_in(&self, secs: f32) {
+        let at = Instant::now() + Duration::from_secs_f32(secs.clamp(0.0, 60.0));
+        self.wake.set(Some(self.wake.get().map_or(at, |w| w.min(at))));
+    }
+
+    /// Seconds since this entry of the command palette was chosen.
+    pub fn choice_age(&self, query: &str, entry: usize) -> f32 {
+        let mut choice = self.choice.borrow_mut();
+        if choice.0 != query || choice.1 != entry {
+            *choice = (query.into(), entry, Instant::now());
+        }
+        self.age(choice.2)
+    }
+
+    /// Seconds since the selection last moved.
+    pub fn since_selected(&self) -> f32 {
+        self.age(self.selected.2)
+    }
+
+    /// A band of light that crosses a line of text now and then. In between the screen can rest.
+    pub fn shine(&self, buf: &mut Buffer, area: Rect, color: Rgb) {
+        const EVERY: f32 = 3.4;
+        const SPEED: f32 = 26.0;
+        const EDGE: f32 = 10.0;
+        let time = self.time() % EVERY;
+        let crossing = (area.width as f32 + 2.0 * EDGE) / SPEED;
+        let center = (!self.calm && time < crossing).then_some(time * SPEED - EDGE);
+        self.wake_in(if center.is_some() { 0.0 } else { EVERY - time });
+        shine(buf, area, color, center);
+    }
+
+    /// The part of a text to show in `width` columns: all of it if it fits, and otherwise it
+    /// scrolls through, resting at its start. `age` is how long it has been there.
+    pub fn roll(&self, text: &str, width: usize, age: f32) -> String {
+        const SPEED: f32 = 7.0;
+        // A whole number of steps, so that all texts on screen move at the same moments.
+        const REST: f32 = 11.0 / SPEED;
+        const GAP: &str = "    ";
+        let long = text.width();
+        if long <= width || self.calm || width < 4 {
+            return fit(text, width);
+        }
+        let total = long + GAP.len();
+        let phase = age.max(0.0) % (REST + total as f32 / SPEED);
+        let moved = (phase - REST) * SPEED;
+        if moved < 1.0 {
+            self.wake_in(REST + 1.0 / SPEED - phase);
+            return fit(text, width);
+        }
+        self.wake_in((moved.floor() + 1.0 - moved) / SPEED);
+        let (from, mut at, mut used, mut out) = (moved as usize, 0, 0, String::new());
+        for c in text.chars().chain(GAP.chars()).chain(text.chars()) {
+            let w = c.width().unwrap_or(0);
+            at += w;
+            if at <= from {
+                continue;
+            }
+            // Half of a wide character has already left.
+            let w = if used == 0 && at - w < from { out.push(' '); at - from } else { out.push(c); w };
+            used += w;
+            if used >= width {
+                if used > width {
+                    out.pop();
+                    out.push(' ');
+                }
+                break;
+            }
+        }
+        out
     }
 
     /// Seconds since start, for endless movement. Stands still in calm mode.
@@ -124,6 +203,7 @@ impl Motion {
 
     /// Advances to the next frame. Returns the accent colour to draw with.
     pub fn step(&mut self, accent: Rgb, tint: Rgb, nav: f32, bass: f32) -> Rgb {
+        self.wake.set(None);
         let dt = self.last.elapsed().as_secs_f32().min(0.3);
         self.last = Instant::now();
         let speed = |rate: f32| if self.calm { 1.0 } else { 1.0 - (-dt * rate).exp() };
@@ -275,14 +355,10 @@ pub fn bloom(buf: &mut Buffer, area: Rect, from: (u16, u16), age: f32) {
     }
 }
 
-/// A band of light that travels along a line of text.
-pub fn shine(buf: &mut Buffer, area: Rect, color: Rgb, time: f32) {
+fn shine(buf: &mut Buffer, area: Rect, color: Rgb, center: Option<f32>) {
     let area = area.intersection(buf.area);
-    let span = area.width as f32 + 30.0;
-    let center = (time * 26.0) % span - 6.0;
     for x in area.x..area.right() {
-        let d = ((x - area.x) as f32 - center) / 4.0;
-        let glow = if time == 0.0 { 0.0 } else { (-d * d).exp() };
+        let glow = center.map_or(0.0, |c| (-(((x - area.x) as f32 - c) / 4.0).powi(2)).exp());
         buf[(x, area.y)].fg = rgb(mix(color, (255, 255, 255), glow * 0.85));
     }
 }
@@ -315,14 +391,21 @@ pub fn decode(text: &str, age: f32, time: f32) -> String {
         .collect()
 }
 
-/// Scrolls text that is too long for its space, resting at the start of each pass.
-pub fn marquee(text: &str, fits: bool, age: f32) -> String {
-    if fits || age > 90.0 {
-        return text.to_string();
+/// Shortens text to `width` columns, counting wide characters properly.
+pub fn fit(s: &str, width: usize) -> String {
+    if s.width() <= width {
+        return s.to_string();
     }
-    let spaced: Vec<char> = text.chars().chain("     ".chars()).collect();
-    let step = ((age * 5.0) as usize % (spaced.len() + 15)).saturating_sub(15);
-    spaced[step..].iter().chain(&spaced[..step]).collect()
+    let (mut out, mut used) = (String::new(), 0);
+    for c in s.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    if width > 0 { out + "…" } else { out }
 }
 
 /// Three tiny dancing bars, marking the track that is playing.
@@ -426,13 +509,34 @@ mod tests {
     }
 
     #[test]
-    fn marquee_rests_then_moves_and_never_changes_length() {
-        assert_eq!(marquee("abc", true, 50.0), "abc");
-        assert!(marquee("abcdef", false, 1.0).starts_with("abcdef"));
-        assert!(marquee("abcdef", false, 3.5).starts_with("cdef"));
-        for i in 0..200 {
-            assert_eq!(marquee("abcdef", false, i as f32 * 0.1).chars().count(), 11);
+    fn long_text_rolls_through_its_space() {
+        let m = Motion::new(false, (0, 0, 0));
+        assert_eq!(m.roll("abc", 5, 50.0), "abc");
+        assert!(m.wake.get().is_none());
+        assert_eq!(m.roll("abcdefgh", 5, 1.0), "abcd…");
+        assert!(m.wake.get().is_some());
+        assert_eq!(m.roll("abcdefgh", 5, 1.6 + 2.5 / 7.0), "cdefg");
+        assert_eq!(m.roll("abcdefgh", 5, 1.6 + 9.5 / 7.0), "   ab");
+        for text in ["Emerson, Lake & Palmer", "日本語のとても長い名前", "שלום עולם ארוך מאוד", "e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}"] {
+            for i in 0..300 {
+                assert!(m.roll(text, 6, i as f32 * 0.05).width() <= 6);
+            }
         }
+        assert_eq!(Motion::new(true, (0, 0, 0)).roll("abcdefgh", 5, 3.0), "abcd…");
+    }
+
+    #[test]
+    fn light_crosses_at_full_speed_and_then_rests() {
+        let mut m = Motion::new(false, (0, 0, 0));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 1));
+        let mut wakes = |secs: f32| {
+            m.born = Instant::now() - Duration::from_secs_f32(3.4 + secs);
+            m.busy_until = m.born;
+            m.wake.set(None);
+            m.shine(&mut buf, Rect::new(0, 0, 18, 1), (9, 9, 9));
+            m.busy()
+        };
+        assert!(wakes(0.1) && wakes(1.0) && !wakes(2.0));
     }
 
     #[test]
@@ -444,7 +548,7 @@ mod tests {
                 splash(&mut buf, area, (0, 255, 255), t);
                 aurora(&mut buf, area, Rect::new(4, 2, 30, 15), (40, 50, 70), (250, 180, 90), t * 50.0, t);
                 shimmer(&mut buf, Rect::new(2, 2, 300, 90), t);
-                shine(&mut buf, Rect::new(0, 0, 300, 1), (1, 2, 3), t);
+                shine(&mut buf, Rect::new(0, 0, 300, 1), (1, 2, 3), Some(t));
                 reveal(&mut buf, area, t);
                 bloom(&mut buf, area, (5, 5), t);
             }

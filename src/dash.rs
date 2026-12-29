@@ -10,6 +10,57 @@ pub struct Segment {
     pub start: f64,
 }
 
+/// How a song is stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Format {
+    pub codec: String,
+    /// Missing for compressed formats, which have none.
+    pub bits: Option<u32>,
+    pub rate: u32,
+    pub kbps: u32,
+}
+
+impl Format {
+    fn khz(&self) -> String {
+        // 44.1 but 96, not 96.0.
+        (self.rate as f64 / 1000.0).to_string()
+    }
+
+    /// "FLAC 24-bit / 96 kHz"
+    pub fn quality(&self) -> String {
+        let bits = self.bits.map_or(String::new(), |b| format!("{b}-bit / "));
+        format!("{} {bits}{} kHz", self.codec, self.khz())
+    }
+
+    /// Together with the bitrate, which is that of the preview and so only roughly right.
+    pub fn full(&self) -> String {
+        format!("{}  ·  ~{} kbps", self.quality(), self.kbps)
+    }
+
+    /// "24/96"
+    pub fn short(&self) -> String {
+        self.bits.map_or(self.codec.clone(), |b| format!("{b}/{}", self.khz()))
+    }
+}
+
+/// Reads the format from a manifest, where it looks like "FLAC_HIRES,96000,24".
+pub fn format(xml: &str) -> Option<Format> {
+    let doc = Document::parse(xml).ok()?;
+    let rep = doc.descendants().find(|n| n.has_tag_name_local("Representation"))?;
+    let codecs = rep.attribute("codecs")?;
+    let codec = match codecs {
+        "flac" | "fLaC" => "FLAC".to_string(),
+        c if c.starts_with("mp4a") => "AAC".to_string(),
+        c => c.to_uppercase(),
+    };
+    Some(Format {
+        codec,
+        bits: rep.attribute("id").and_then(|id| id.split(',').nth(2)?.parse().ok()),
+        rate: rep.attribute("audioSamplingRate")?.parse().ok()?,
+        kbps: rep.attribute("bandwidth")?.parse::<u32>().ok()?.div_ceil(1000),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Manifest {
     pub init_url: String,
@@ -93,6 +144,16 @@ mod tests {
         assert_eq!(m.segments.len(), 4);
         assert_eq!(m.segments[3].url, "https://x/4.mp4?a=1&b=2");
         assert!((m.duration - (176128.0 * 3.0 / 44100.0 + 1.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reads_the_exact_format() {
+        let f = format(MPD).unwrap();
+        assert_eq!(f.full(), "FLAC 16-bit / 44.1 kHz  ·  ~900 kbps");
+        let f = format(&MPD.replace("FLAC,44100,16", "FLAC_HIRES,96000,24").replace("Rate=\"44100", "Rate=\"96000")).unwrap();
+        assert_eq!((f.quality().as_str(), f.short().as_str()), ("FLAC 24-bit / 96 kHz", "24/96"));
+        let f = format(&MPD.replace("FLAC,44100,16", "AACLC").replace("\"flac\"", "\"mp4a.40.2\"")).unwrap();
+        assert_eq!((f.quality().as_str(), f.bits), ("AAC 44.1 kHz", None));
     }
 
     #[test]

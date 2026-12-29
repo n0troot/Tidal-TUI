@@ -39,7 +39,7 @@ Press `/` and type. `pgdn` jumps to the next section: tracks, artists, albums, p
 
 ### Artists and albums
 
-`A` opens the artist of a song and `L` its album. Artist pages list the most played songs and all releases.
+`A` opens the artist of a song and `L` its album. Artist pages list the most played songs and all releases. `f` adds the selected song or artist to your collection or removes it, and `F` does so for the artist of a song.
 
 ![Opeth's albums, with Watershed selected](docs/artist.png)
 
@@ -47,17 +47,17 @@ Press `/` and type. `pgdn` jumps to the next section: tracks, artists, albums, p
 
 ### Now playing
 
-`v` opens the player, `l` the lyrics and `i` the credits and release details. Colours follow the cover.
+`v` opens the player, `l` the lyrics and `i` the credits and release details. Colours follow the cover. The best format TIDAL has of a song is shown too, such as FLAC 24-bit / 96 kHz with its approximate bitrate.
 
 ![Details of Kentucky Avenue by Tom Waits](docs/credits.png)
 
 ### Visuals
 
-`z` fills the window with visuals that move to the music, with synced lyrics when there are any. `c` switches between Ring, Nebula, Warp and Ridges.
+`z` fills the window with visuals that move to the music, with synced lyrics when there are any. `c` switches between Turntable, Nebula, Warp and Mountains. The turntable swaps records when the album changes, and each mountain is as high as its part of the sound is loud.
 
-![Ring, with The Stargate by Blood Incantation](docs/ring.png)
+![Turntable, with Epitaph by King Crimson](docs/turntable.png)
 
-![Ridges, with Falling Snow by Agalloch](docs/ridges.png)
+![Mountains, with Heir Apparent by Opeth](docs/mountains.png)
 
 ### Command menu
 

@@ -67,6 +67,15 @@ impl Api {
     }
 
     pub async fn stream(&self, track_id: &str, hires: bool) -> Result<Stream> {
+        parse_stream(&self.manifest(track_id, hires).await?)
+    }
+
+    /// The best format that a track comes in.
+    pub async fn format(&self, track_id: &str) -> Result<dash::Format> {
+        dash::format(&manifest_xml(&self.manifest(track_id, true).await?)?).context("the format isn't given")
+    }
+
+    async fn manifest(&self, track_id: &str, hires: bool) -> Result<Value> {
         let mut query = vec![
             ("adaptive", "false"),
             ("manifestType", "MPEG_DASH"),
@@ -78,18 +87,22 @@ impl Api {
         if hires {
             query.push(("formats", "FLAC_HIRES"));
         }
-        let json = self.get(&format!("/trackManifests/{track_id}"), &query).await?;
-        parse_stream(&json["data"]["attributes"])
+        let mut json = self.get(&format!("/trackManifests/{track_id}"), &query).await?;
+        Ok(json["data"]["attributes"].take())
     }
+}
+
+fn manifest_xml(attrs: &Value) -> Result<String> {
+    let uri = attrs["uri"].as_str().context("Tidal returned no stream for this track")?;
+    let b64 = uri.split_once(";base64,").context("unexpected stream address")?.1;
+    Ok(String::from_utf8(STANDARD.decode(b64)?)?)
 }
 
 fn parse_stream(attrs: &Value) -> Result<Stream> {
     if attrs["drmData"].is_object() {
         bail!("this track is copy-protected and can't be played here");
     }
-    let uri = attrs["uri"].as_str().context("Tidal returned no stream for this track")?;
-    let b64 = uri.split_once(";base64,").context("unexpected stream address")?.1;
-    let xml = String::from_utf8(STANDARD.decode(b64)?)?;
+    let xml = manifest_xml(attrs)?;
     let norm = &attrs["trackAudioNormalizationData"];
     let db = norm["replayGain"].as_f64().unwrap_or(0.0) as f32;
     let peak = norm["peakAmplitude"].as_f64().unwrap_or(1.0) as f32;

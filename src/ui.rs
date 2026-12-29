@@ -2,11 +2,12 @@
 
 use crate::{
     cache,
+    deck::{self, Room},
     app::{ART_WIDTH, App, CARD_WIDTH, Hit, NAV, Panel, Popup, Repeat, Row, Wave, rows},
     art::rgb,
     letters::Spot,
     model::{Cover, Item, Kind, Rgb, Track, clock},
-    motion::{self, BASE, ease, hue_shift, mix},
+    motion::{self, BASE, Motion, ease, fit, hue_shift, mix},
     pages::Route,
     palette,
     stage::{self, Canvas, Look, Scene},
@@ -28,23 +29,6 @@ const RAISED: Rgb = (30, 30, 38);
 const TEXT: Color = Color::Rgb(238, 238, 243);
 const SOFT: Color = Color::Rgb(158, 158, 172);
 const FAINT: Color = Color::Rgb(98, 98, 112);
-
-/// Shortens text to `width` columns, counting wide characters properly.
-fn fit(s: &str, width: usize) -> String {
-    if s.width() <= width {
-        return s.to_string();
-    }
-    let (mut out, mut used) = (String::new(), 0);
-    for c in s.chars() {
-        let w = c.width().unwrap_or(0);
-        if used + w + 1 > width {
-            break;
-        }
-        used += w;
-        out.push(c);
-    }
-    if width > 0 { out + "…" } else { out }
-}
 
 /// Shortens or pads text to exactly `width` columns.
 fn pad(s: &str, width: usize) -> String {
@@ -97,6 +81,12 @@ fn text(buf: &mut Buffer, x: u16, y: u16, width: u16, s: &str, style: Style) {
     if buf.area.contains((x, y).into()) {
         buf.set_stringn(x, y, visual(&fit(s, width as usize)), width as usize, style);
     }
+}
+
+/// Like `text`, but what doesn't fit scrolls through. `age` is how long it has been there.
+#[allow(clippy::too_many_arguments)]
+fn roll(buf: &mut Buffer, motion: &Motion, x: u16, y: u16, width: u16, s: &str, style: Style, age: f32) {
+    text(buf, x, y, width, &motion.roll(s, width as usize, age), style);
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -175,18 +165,25 @@ fn show_stage(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) {
         }
     }
     // Before the singing starts, and at the start of songs without lyrics: the title.
-    if let Some((title, ..)) = &playing {
+    let turntable = app.stage.scene == Scene::Turntable;
+    if let Some((title, artist, ..)) = &playing {
         let age = app.motion.track_age(title);
-        if words.is_none() && (position < 9.0 || age < 9.0) {
+        if words.is_none() && (position < 9.0 || age < 9.0 || (turntable && !sung)) {
             words = Some((title.clone(), age));
+            coming = artist.clone();
         }
     }
-    let ring = app.stage.scene == Scene::Ring;
-    // The ring makes room for lyrics below it.
-    let (ring_y, radius) = if sung { (h * 0.31, h * 0.165) } else { (h * 0.46, h * 0.225) };
-    let radius = radius.min(w * 0.22);
+    let sleeve = playing.as_ref().and_then(|p| p.2.clone());
+    // The turntable leaves room for lyrics below it, or for the title.
+    let room = Room::new(w, h * 0.70, |side| app.gallery.square(side));
     let mut canvas = Canvas::new(area);
-    let look = Look { accent: app.accent, tint: app.motion.tint(), bars: &app.spectrum.bars, pulse: app.motion.pulse, ring: (w / 2.0, ring_y, radius) };
+    let look = Look { accent: app.accent, tint: app.motion.tint(), pulse: app.motion.pulse };
+    if turntable {
+        deck::wall(&mut canvas, &room, look.accent, look.tint);
+        if app.stage.deck.step(sleeve.as_ref(), app.playing, still) {
+            app.motion.stir();
+        }
+    }
     app.stage.paint(&mut canvas, &look);
     let controls_shown = if app.playing { stage::controls_shown(app.motion.age(app.stage.touched)) } else { 1.0 };
     if controls_shown > 0.0 {
@@ -194,10 +191,10 @@ fn show_stage(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) {
     }
     let mut plain = None;
     let mut drawn = false;
-    if let Some((line, age)) = words.filter(|w| !w.0.trim().is_empty() && !(ring && !sung)) {
+    if let Some((line, age)) = words.filter(|w| !w.0.trim().is_empty()) {
         let (middle, room) = match app.stage.scene {
-            Scene::Ring => (h * 0.77, h * 0.32),
-            Scene::Ridges => (h * 0.24, h * 0.42),
+            Scene::Turntable => (h * 0.80, h * 0.19),
+            Scene::Mountains => (h * 0.24, h * 0.42),
             _ => (h * 0.46, h * 0.6),
         };
         let shown = if still { 1.0 } else { ease(age / 0.4) };
@@ -241,15 +238,25 @@ fn show_stage(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) {
         let x = area.x + (area.width - line.width() as u16) / 2;
         text(buf, x, area.y + row, area.width - 8, &line, Style::new().fg(color).bold());
     }
-    if ring && let Some((_, _, art)) = &playing {
-        // The largest square inside the circle.
-        let side = ((radius * 1.36) as u16).max(4);
-        let tall = app.gallery.square(side);
-        let place = Rect::new(area.x + (area.width - side) / 2, area.y + (ring_y as u16 / 2).saturating_sub(tall / 2), side, tall);
-        if let Some(accent) = cover(buf, app, art.as_ref(), place, area, covered) {
-            app.accent_target = accent;
+    if turntable {
+        let place = room.stand;
+        let address = |c: &Cover| c.url(app.gallery.pixels(place.width)).map(String::from);
+        let moving = app.stage.deck.moving().map(|c| c.and_then(address));
+        for url in moving.iter().flatten() {
+            app.gallery.prepare(url, place.width, place.height);
         }
-    } else if let Some(cover) = playing.as_ref().and_then(|p| p.2.as_ref()) && let Some(accent) = cover.url(0).and_then(|k| app.accents.get(k)) {
+        let thumbs = [0, 1].map(|i| moving[i].as_ref().and_then(|u| app.gallery.thumb(u, place.width, place.height)));
+        let shown = ease(app.motion.age(app.stage.since) / 0.5);
+        let color = mix(BASE, mix(app.accent, (255, 255, 255), 0.72), shown);
+        let through = (position / app.duration.max(1.0)) as f32;
+        app.stage.deck.show(buf, area, &canvas, &room, color, &app.spectrum.bars, app.motion.pulse, through, thumbs, app.gallery.sixels().is_some());
+        let standing = app.stage.deck.standing().cloned();
+        if standing.is_some() || sleeve.is_none() {
+            let place = Rect::new(area.x + place.x, area.y + place.y, place.width, place.height);
+            cover(buf, app, standing.as_ref(), place, area, covered);
+        }
+    }
+    if let Some(cover) = playing.as_ref().and_then(|p| p.2.as_ref()) && let Some(accent) = cover.url(0).and_then(|k| app.accents.get(k)) {
         app.accent_target = *accent;
     }
     if controls_shown < 0.5 {
@@ -283,7 +290,7 @@ fn sidebar(buf: &mut Buffer, area: Rect, app: &mut App) {
     fill(buf, area, PANEL);
     let accent = rgb(app.accent);
     text(buf, area.x + 2, area.y + 1, 16, "◆ T I D A L", Style::new().fg(accent).bold());
-    motion::shine(buf, Rect::new(area.x + 2, area.y + 1, 11, 1), app.accent, app.motion.time());
+    app.motion.shine(buf, Rect::new(area.x + 2, area.y + 1, 11, 1), app.accent);
     // The highlight glides between entries.
     let glow = Rect::new(area.x, area.y + 3 + app.motion.nav.round() as u16, area.width, 1);
     if glow.y < area.bottom() {
@@ -451,8 +458,9 @@ fn header(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) -> u16 {
         Kind::Playlist => "PLAYLIST",
     };
     text(buf, x, area.y + 1, w, kind, Style::new().fg(rgb(app.accent)).bold());
-    text(buf, x, area.y + 2, w, &card.title, Style::new().fg(TEXT).bold());
-    text(buf, x, area.y + 3, w, &card.subtitle, Style::new().fg(SOFT));
+    let age = app.motion.age(app.view().since);
+    roll(buf, &app.motion, x, area.y + 2, w, &card.title, Style::new().fg(TEXT).bold(), age);
+    roll(buf, &app.motion, x, area.y + 3, w, &card.subtitle, Style::new().fg(SOFT), age);
     let page = &app.view().page;
     let tracks: Vec<f64> =
         page.sections.iter().flat_map(|s| &s.items).filter_map(|i| if let Item::Track(t) = i { Some(t.secs) } else { None }).collect();
@@ -595,19 +603,21 @@ fn preview(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) {
         text(buf, x, y, w, &line, Style::new().fg(TEXT).bold());
         y += 1;
     }
-    text(buf, x, y, w, &subtitle, Style::new().fg(SOFT));
+    let age = app.motion.since_selected();
+    roll(buf, &app.motion, x, y, w, &subtitle, Style::new().fg(SOFT), age);
     y += 2;
     let bottom = area.bottom().saturating_sub(1);
     if let Item::Track(t) = &item {
         let facts = [
             ("Album", t.album.as_ref().map_or(String::new(), |a| a.name.clone())),
             ("Length", clock(t.secs)),
-            ("Quality", if t.hires { "Hi-Res".into() } else { String::new() }),
+            ("Format", app.format_of(t).map_or(if t.hires { "Hi-Res".into() } else { String::new() }, |f| f.quality())),
+            ("Bitrate", app.format_of(t).map_or(String::new(), |f| format!("~{} kbps", f.kbps))),
         ];
         for (name, fact) in facts.iter().filter(|f| !f.1.is_empty()) {
             if y < bottom {
                 text(buf, x, y, 9, name, Style::new().fg(FAINT));
-                text(buf, x + 9, y, w - 9, fact, Style::new().fg(SOFT));
+                roll(buf, &app.motion, x + 9, y, w - 9, fact, Style::new().fg(SOFT), age);
             }
             y += 1;
         }
@@ -626,7 +636,7 @@ fn preview(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) {
     for (i, t) in tracks.enumerate().take(bottom.saturating_sub(y) as usize) {
         let (y, time) = (y + i as u16, clock(t.secs));
         text(buf, x, y, 3, &format!("{:>2}", i + 1), Style::new().fg(FAINT));
-        text(buf, x + 4, y, w - 11, &t.title, Style::new().fg(Color::Rgb(205, 205, 215)));
+        roll(buf, &app.motion, x + 4, y, w - 11, &t.title, Style::new().fg(Color::Rgb(205, 205, 215)), age);
         text(buf, x + w - time.width() as u16, y, 8, &time, Style::new().fg(FAINT));
     }
 }
@@ -645,9 +655,10 @@ fn heading(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) -> u16 {
             let across = mix(mix(BASE, tint, 0.6), BASE, y as f32 / full as f32);
             fill(buf, Rect::new(area.x, area.y + y, area.width, 1), across);
         }
-        text(buf, area.x + 2, area.y, area.width / 2, &card.title, Style::new().fg(TEXT).bold());
+        let age = app.motion.age(app.view().since);
+        roll(buf, &app.motion, area.x + 2, area.y, area.width / 2, &card.title, Style::new().fg(TEXT).bold(), age);
         let used = card.title.width().min(area.width as usize / 2) as u16 + 4;
-        text(buf, area.x + used, area.y, area.width.saturating_sub(used), &card.subtitle, Style::new().fg(SOFT));
+        roll(buf, &app.motion, area.x + used, area.y, area.width.saturating_sub(used), &card.subtitle, Style::new().fg(SOFT), age);
         return height + 1;
     }
     if !roomy {
@@ -690,12 +701,16 @@ fn heading(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) -> u16 {
         Kind::Playlist => "PLAYLIST",
     };
     text(buf, x, area.y + 1, w, kind, Style::new().fg(rgb(app.accent)).bold());
+    if card.kind == Kind::Artist && app.followed.contains(&card.id) {
+        text(buf, x + 9, area.y + 1, w.saturating_sub(9), "♥ In your artists", Style::new().fg(rgb(app.accent)));
+    }
+    let age = app.motion.age(app.view().since);
     let mut y = area.y + 3 + title.unwrap_or(1);
     if title.is_none() {
-        text(buf, x, area.y + 3, w, &card.title, Style::new().fg(TEXT).bold());
+        roll(buf, &app.motion, x, area.y + 3, w, &card.title, Style::new().fg(TEXT).bold(), age);
         y += 1;
     }
-    text(buf, x, y, w, &card.subtitle, Style::new().fg(Color::Rgb(205, 205, 215)));
+    roll(buf, &app.motion, x, y, w, &card.subtitle, Style::new().fg(Color::Rgb(205, 205, 215)), age);
     let page = &app.view().page;
     let items = || page.sections.iter().flat_map(|s| &s.items);
     let facts = if card.kind == Kind::Artist {
@@ -705,10 +720,11 @@ fn heading(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) -> u16 {
     } else {
         let more = if page.next.is_some() { "+" } else { "" };
         let secs = items().filter_map(|i| if let Item::Track(t) = i { Some(t.secs) } else { None }).sum();
-        format!("{}{more} tracks  ·  {}{more}", items().count(), clock(secs))
+        let format = app.album_sample().and_then(|t| app.format_of(t)).map_or(String::new(), |f| format!("  ·  {}", f.quality()));
+        format!("{}{more} tracks  ·  {}{more}{format}", items().count(), clock(secs))
     };
     text(buf, x, y + 1, w, &facts, Style::new().fg(SOFT));
-    let hint = if card.kind == Kind::Artist { "pgdn / pgup next section    R radio" } else { "enter play    a queue    R radio" };
+    let hint = if card.kind == Kind::Artist { "pgdn / pgup next section    F like" } else { "enter play    a queue    R radio" };
     if y + 3 < place.bottom() {
         text(buf, x, y + 3, w, hint, Style::new().fg(Color::Rgb(140, 140, 154)));
     }
@@ -748,20 +764,24 @@ fn track_row(buf: &mut Buffer, area: Rect, app: &mut App, t: &Track, index: usiz
     let wide = room >= 70 && !matches!(app.view().route, Route::Album(_));
     let title_width = if wide { room * 42 / 100 } else { room * 58 / 100 };
     let artist_width = if wide { room * 29 / 100 } else { room - title_width };
-    let badges = [(t.explicit, " E"), (t.hires, " HR")];
+    let quality = app.format_of(t).map_or(if t.hires { " HR".into() } else { String::new() }, |f| format!(" {}", f.short()));
+    let badges = [(t.explicit, " E"), (true, quality.as_str())];
     let badge_width: usize = badges.iter().filter(|b| b.0).map(|b| b.1.width()).sum();
+    // The selected row starts scrolling when it is selected, the others with the page.
+    let page_age = app.motion.age(app.view().since);
+    let age = if selected { app.motion.since_selected().min(page_age) } else { page_age };
     let mut line = vec![Span::styled(
-        visual(&fit(&t.title, title_width.saturating_sub(badge_width + 1))).into_owned(),
+        visual(&app.motion.roll(&t.title, title_width.saturating_sub(badge_width + 1), age)).into_owned(),
         if current { accent.bold() } else { Style::new().fg(TEXT) },
     )];
     line.extend(badges.iter().filter(|b| b.0).map(|b| Span::styled(b.1, Style::new().fg(FAINT))));
     let x = area.x + 6;
     buf.set_line(x, area.y, &Line::from(line), title_width as u16);
     let x = x + title_width as u16;
-    text(buf, x, area.y, artist_width.saturating_sub(1) as u16, &t.artist_line(), Style::new().fg(SOFT));
+    roll(buf, &app.motion, x, area.y, artist_width.saturating_sub(1) as u16, &t.artist_line(), Style::new().fg(SOFT), age);
     if wide && let Some(album) = &t.album {
         let x = x + artist_width as u16;
-        text(buf, x, area.y, (room - title_width - artist_width) as u16, &album.name, Style::new().fg(FAINT));
+        roll(buf, &app.motion, x, area.y, (room - title_width - artist_width) as u16, &album.name, Style::new().fg(FAINT), age);
     }
     app.hits.push((area, Hit::Item(index)));
 }
@@ -779,6 +799,7 @@ fn card(
 ) {
     let art_height = app.card_height as i32 - 3;
     let accent = rgb(app.accent);
+    let page_age = app.motion.age(app.view().since);
     // Partly scrolled cards: `Rect` can't start above the screen, so draw art only when its top shows.
     if y >= clip.y as i32 {
         let art = Rect::new(x, y as u16, ART_WIDTH, art_height as u16);
@@ -788,14 +809,20 @@ fn card(
     if let Some(y) = line(0) {
         let style = if selected { Style::new().fg(accent).bold() } else { Style::new().fg(TEXT) };
         let indent = if selected { 2 } else { 0 };
+        let key = app.view().key;
         text(buf, x, y, indent, "▸", style);
-        text(buf, x + indent, y, ART_WIDTH - indent, &c.title, style);
+        let age = if selected { app.motion.selected_age(key, index).min(page_age) } else { page_age };
+        roll(buf, &app.motion, x + indent, y, ART_WIDTH - indent, &c.title, style, age);
         if selected {
-            motion::shine(buf, Rect::new(x, y, ART_WIDTH, 1), app.accent, app.motion.time());
+            app.motion.shine(buf, Rect::new(x, y, ART_WIDTH, 1), app.accent);
         }
     }
     if let Some(y) = line(1) {
-        text(buf, x, y, ART_WIDTH, &c.subtitle, Style::new().fg(if selected { Color::Rgb(215, 215, 222) } else { FAINT }));
+        let age = if selected { app.motion.since_selected().min(page_age) } else { page_age };
+        let liked = c.kind == Kind::Artist && app.followed.contains(&c.id);
+        let from = if liked { 2 } else { 0 };
+        text(buf, x, y, from, "♥", Style::new().fg(accent));
+        roll(buf, &app.motion, x + from, y, ART_WIDTH - from, &c.subtitle, Style::new().fg(if selected { Color::Rgb(215, 215, 222) } else { FAINT }), age);
     }
     let top = y.max(clip.y as i32) as u16;
     let bottom = (y + art_height + 2).clamp(clip.y as i32, clip.bottom() as i32) as u16;
@@ -888,9 +915,8 @@ fn player_bar(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) {
     let left = (area.x + third).saturating_sub(x);
     let liked = app.shown().is_some_and(|t| app.liked.contains(&t.id));
     let (age, time) = (app.motion.track_age(&title), app.motion.time());
-    let shown = motion::marquee(&motion::decode(&title, age, time), title.width() <= left as usize, age);
-    text(buf, x, area.y + 1, left, &shown, Style::new().fg(TEXT).bold());
-    text(buf, x, area.y + 2, left, &artist, Style::new().fg(SOFT));
+    roll(buf, &app.motion, x, area.y + 1, left, &motion::decode(&title, age, time), Style::new().fg(TEXT).bold(), age);
+    roll(buf, &app.motion, x, area.y + 2, left, &artist, Style::new().fg(SOFT), age);
     let spinner = format!("{} starting", motion::spinner(time));
     let status = if app.starting {
         spinner.as_str()
@@ -905,7 +931,8 @@ fn player_bar(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) {
     };
     text(buf, x, area.y + 3, left, status, Style::new().fg(rgb(app.accent)));
     let after = if status.is_empty() { 0 } else { status.width() as u16 + 2 };
-    text(buf, x + after, area.y + 3, left.saturating_sub(after), "v now playing", Style::new().fg(FAINT));
+    let format = app.shown().and_then(|t| app.format_of(t)).map_or("v now playing".into(), |f| f.quality());
+    text(buf, x + after, area.y + 3, left.saturating_sub(after), &format, Style::new().fg(FAINT));
 
     let middle = Rect::new(area.x + third + 1, area.y + 3, area.width.saturating_sub(third + 21), 1);
     controls(buf, middle.x + middle.width / 2, area.y + 1, app);
@@ -948,18 +975,20 @@ fn now_playing(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) {
     let label = if app.starting { "STARTING" } else if app.clipped { "30S PREVIEW" } else { "NOW PLAYING" };
     text(buf, x, y, w, label, Style::new().fg(accent).bold());
     y += 2;
-    motion::shine(buf, Rect::new(x, top, label.len() as u16, 1), app.accent, time);
+    app.motion.shine(buf, Rect::new(x, top, label.len() as u16, 1), app.accent);
     for line in wrap(&title, w as usize, 2) {
         text(buf, x, y, w, &motion::decode(&line, age, time), Style::new().fg(TEXT).bold());
         y += 1;
     }
-    text(buf, x, y, w, &motion::decode(&artist, age - 0.15, time), Style::new().fg(Color::Rgb(205, 205, 215)));
+    roll(buf, &app.motion, x, y, w, &motion::decode(&artist, age - 0.15, time), Style::new().fg(Color::Rgb(205, 205, 215)), age);
     if let Some(t) = app.shown() {
         y += 1;
-        text(buf, x, y, w, t.album.as_ref().map_or("", |a| a.name.as_str()), Style::new().fg(SOFT));
+        roll(buf, &app.motion, x, y, w, t.album.as_ref().map_or("", |a| a.name.as_str()), Style::new().fg(SOFT), age);
         let mut tags = vec![];
         tags.extend(app.liked.contains(&t.id).then_some("♥ In your tracks"));
-        tags.extend(t.hires.then_some("Hi-Res available"));
+        tags.extend(t.artists.first().is_some_and(|a| app.followed.contains(&a.id)).then_some("♥ In your artists"));
+        let format = app.format_of(t).map(|f| f.full());
+        tags.extend(format.as_deref().or(t.hires.then_some("Hi-Res available")));
         tags.extend(t.explicit.then_some("Explicit"));
         y += 1;
         text(buf, x, y, w, &tags.join("  ·  "), Style::new().fg(accent));
@@ -1012,7 +1041,7 @@ fn up_next(buf: &mut Buffer, area: Rect, app: &mut App, age: f32) {
         let color = rgb(mix((60, 60, 70), mix((225, 225, 235), (120, 120, 135), i as f32 / 8.0), settled));
         let time = clock(t.secs);
         let name = format!("{}  ·  {}", t.title, t.artist_line());
-        text(buf, area.x, y, area.width.saturating_sub(8), &name, Style::new().fg(color));
+        roll(buf, &app.motion, area.x, y, area.width.saturating_sub(8), &name, Style::new().fg(color), age);
         text(buf, area.x + area.width.saturating_sub(time.width() as u16), y, 8, &time, Style::new().fg(FAINT));
     }
 }
@@ -1261,7 +1290,7 @@ fn popup(f: &mut Frame, area: Rect, app: &mut App) {
                 [("1-7 tab", "switch screen"), ("-  +", "volume")],
                 [("arrows", "move around"), ("s", "shuffle")],
                 [("g  G", "top / bottom"), ("r", "repeat")],
-                [("pgdn/pgup", "next / last section"), ("f", "add to your tracks")],
+                [("pgdn/pgup", "next / last section"), ("f", "like song or artist")],
                 [("v  F2", "now playing"), ("tab", "its next panel")],
                 [("l", "its lyrics"), ("i", "its credits")],
                 [("a", "add to queue"), ("p", "add to playlist")],
@@ -1270,7 +1299,7 @@ fn popup(f: &mut Frame, area: Rect, app: &mut App) {
                 [("L", "go to album"), ("F5", "refresh")],
                 [("c", "visuals style"), ("wheel", "scroll / volume")],
                 [("o", "open Tidal's window"), ("?", "this help")],
-                [("q", "quit"), ("", "")],
+                [("q", "quit"), ("F", "like song's artist")],
             ];
             let cell = |(key, what): (&str, &str)| {
                 [Span::styled(pad(key, 10), accent), Span::styled(pad(what, 20), Style::new().fg(SOFT))]
@@ -1293,6 +1322,7 @@ fn popup(f: &mut Frame, area: Rect, app: &mut App) {
                 Line::default(),
             ];
             let label = width as usize - 6 - 3 - 10;
+            let chosen = app.motion.choice_age(query, *selected);
             for (i, e) in found.iter().enumerate().skip(from).take(SHOWN) {
                 let here = i == *selected;
                 let back = if here { Style::new().bg(rgb(mix(PANEL, app.accent, 0.22))) } else { Style::new() };
@@ -1300,7 +1330,7 @@ fn popup(f: &mut Frame, area: Rect, app: &mut App) {
                 lines.push(
                     Line::from(vec![
                         Span::styled(pad(e.icon, 3), accent),
-                        Span::styled(pad(&visual(&fit(&e.label, label)), label), name),
+                        Span::styled(pad(&visual(&if here { app.motion.roll(&e.label, label, chosen) } else { fit(&e.label, label) }), label), name),
                         Span::styled(format!("{:>10}", e.hint), Style::new().fg(FAINT)),
                     ])
                     .style(back),
