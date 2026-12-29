@@ -47,7 +47,7 @@ Press `/` and type. `pgdn` jumps to the next section: tracks, artists, albums, p
 
 ### Now playing
 
-`v` opens the player, `l` the lyrics and `i` the credits and release details. Colours follow the cover. The best format TIDAL has of a song is shown too, such as FLAC 24-bit / 96 kHz with its approximate bitrate.
+`v` opens the player, `l` the lyrics and `i` the credits and release details. Colours follow the cover. The best quality TIDAL has of a song is shown too.
 
 ![Details of Kentucky Avenue by Tom Waits](docs/credits.png)
 

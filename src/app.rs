@@ -522,9 +522,11 @@ impl App {
         });
     }
 
-    /// Finds out how the songs are stored that are being looked at, one after another.
+    /// Finds out how the songs are stored that are being looked at, one after another. That means
+    /// asking for the music, which counts as listening on a second device: Tidal then pauses the
+    /// first. So never do it while Tidal itself plays.
     fn look_up_formats(&mut self) {
-        if self.asking_format {
+        if self.asking_format || !self.is_preview() {
             return;
         }
         let rested = self.resting.2.elapsed() > Duration::from_millis(300);
@@ -2237,6 +2239,7 @@ mod tests {
             secs: 100.0 + n as f64 * 10.0,
             explicit: false,
             hires: false,
+            lossless: false,
             number: Some((1, n)),
             popularity: 0.0,
             entry: None,
@@ -2548,6 +2551,9 @@ mod tests {
                 app.now_playing = now_playing;
                 app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
                 app.tick();
+                // This alone makes Tidal pause.
+                app.look_up_formats();
+                assert!(!app.asking_format, "{code:?}");
                 let played = |c: &Command| !matches!(c, Command::Show | Command::Volume(_) | Command::Warm);
                 assert!(app.playing && app.current == Some(0) && app.seeking.is_none() && !sent.try_iter().any(|c| played(&c)), "{code:?}");
             }

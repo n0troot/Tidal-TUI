@@ -38,6 +38,8 @@ pub struct Track {
     pub secs: f64,
     pub explicit: bool,
     pub hires: bool,
+    #[serde(default)]
+    pub lossless: bool,
     /// (volume, track number) on its album.
     pub number: Option<(u64, u64)>,
     /// How much it is played, 0 to 1.
@@ -47,6 +49,15 @@ pub struct Track {
 }
 
 impl Track {
+    /// The best that Tidal has of it, as far as that is known without asking for the music itself.
+    pub fn quality(&self) -> &'static str {
+        match (self.hires, self.lossless) {
+            (true, _) => "Hi-Res FLAC",
+            (_, true) => "FLAC 16-bit / 44.1 kHz",
+            _ => "",
+        }
+    }
+
     pub fn artist_line(&self) -> String {
         self.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
     }
@@ -223,6 +234,7 @@ impl<'a> Doc<'a> {
             secs: parse_duration(a["duration"].as_str().unwrap_or("")),
             explicit: a["explicit"].as_bool().unwrap_or(false),
             hires: a["mediaTags"].as_array().is_some_and(|t| t.iter().any(|t| t == "HIRES_LOSSLESS")),
+            lossless: a["mediaTags"].as_array().is_some_and(|t| t.iter().any(|t| t == "LOSSLESS")),
             number: link.and_then(|l| number(&l["meta"])),
             popularity: a["popularity"].as_f64().unwrap_or(0.0),
             entry: None,

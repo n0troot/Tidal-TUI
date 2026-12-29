@@ -25,7 +25,7 @@ use windows::{
             eRender,
         },
         System::{
-            Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+            Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoTaskMemFree, CoInitializeEx},
             Threading::{
                 AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
                 QueryFullProcessImageNameW,
@@ -175,9 +175,7 @@ pub fn spawn(events: UnboundedSender<Event>) -> mpsc::Sender<Command> {
                     mixed: Mixed::default(),
                     hold: None,
                     quiet_until: Instant::now(),
-                    paused: false,
-                    fresh: Instant::now(),
-                    stopped: None,
+                    vigil: Vigil::default(),
                     source: String::new(),
                     wanted: None,
                     restore_until: Instant::now(),
@@ -359,6 +357,76 @@ fn unmute(wanted: Option<f32>) {
     }
 }
 
+/// Sees to it that only this app pauses the music. Tidal, hidden, also stops for reasons that nobody
+/// asked for: by itself at the start of a song, or when some other program or device tells it to.
+#[derive(Default)]
+struct Vigil {
+    /// The music was started from within this app, and not paused there since.
+    wanted: bool,
+    started: Option<Instant>,
+    /// The song that played last, and where the sound went.
+    playing: String,
+    device: String,
+    device_at: Option<Instant>,
+    stopped: Option<Instant>,
+    resumed: Option<Instant>,
+    looked: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Fine,
+    /// Paused, but maybe only for a moment.
+    Wait,
+    Resume,
+}
+
+impl Vigil {
+    fn start(&mut self, now: Instant) {
+        (self.wanted, self.started, self.stopped, self.resumed) = (true, Some(now), None, None);
+    }
+
+    fn look(&mut self, s: &Snapshot, device: impl Fn() -> String, now: Instant) -> Verdict {
+        let since = |at: Option<Instant>| at.map_or(Duration::MAX, |at| now.saturating_duration_since(at));
+        let slept = self.looked.is_some() && since(self.looked) > Duration::from_secs(15);
+        self.looked = Some(now);
+        if s.playing {
+            self.stopped = None;
+            self.playing.clone_from(&s.title);
+            if since(self.device_at) > Duration::from_secs(2) {
+                (self.device, self.device_at) = (device(), Some(now));
+            }
+            return Verdict::Fine;
+        }
+        if !self.wanted || s.duration <= 0.0 {
+            return Verdict::Fine;
+        }
+        let starting = since(self.started) < Duration::from_secs(10) && s.position < 2.0;
+        if !starting {
+            // The end of a song, after which the app decides what comes.
+            if s.title != self.playing || s.duration - s.position < 3.0 {
+                return Verdict::Fine;
+            }
+            // Meant after all: paused again right after it was resumed, by a headset for example. Nor
+            // should it start to blare from the speakers after the headphones are gone, or on waking up.
+            if self.stopped.is_none() && (slept || since(self.resumed) < Duration::from_secs(3) || device() != self.device) {
+                self.wanted = false;
+                return Verdict::Fine;
+            }
+        }
+        let patience = Duration::from_millis(if starting { 1500 } else { 250 });
+        if now.saturating_duration_since(*self.stopped.get_or_insert(now)) < patience {
+            return Verdict::Wait;
+        }
+        // Should Tidal not react, try again after a while.
+        self.stopped = Some(now + Duration::from_millis(1000));
+        if !starting {
+            self.resumed = Some(now);
+        }
+        Verdict::Resume
+    }
+}
+
 struct Remote {
     manager: Manager,
     events: UnboundedSender<Event>,
@@ -367,11 +435,7 @@ struct Remote {
     mixed: Mixed,
     /// Until when a pause is enforced. A track that is still loading ignores being paused.
     hold: Option<Instant>,
-    /// Paused from within this app. Any other pause right at the start of a song is Tidal's mistake.
-    paused: bool,
-    /// When the current song was started, and since when it is paused.
-    fresh: Instant,
-    stopped: Option<Instant>,
+    vigil: Vigil,
     /// Until when Tidal showing itself is taken for the effect of our own link.
     quiet_until: Instant,
     /// The link that Tidal's current queue came from.
@@ -408,7 +472,7 @@ impl Remote {
             }
             last_look = Instant::now();
             let session = self.session();
-            let now = session.as_ref().and_then(|s| self.snapshot(s).ok());
+            let mut now = session.as_ref().and_then(|s| self.snapshot(s).ok());
             if now.as_ref().is_some_and(|n| self.mixed.is_mixed(n)) {
                 continue;
             }
@@ -431,7 +495,16 @@ impl Remote {
                 let _ = session.as_ref().map(|s| s.TryPauseAsync());
                 continue;
             }
-            self.keep_playing(session.as_ref(), now.as_ref());
+            if self.opening.is_none() && self.hold.is_none() && QUIET.load(Ordering::SeqCst) && let Some(n) = &mut now {
+                match self.vigil.look(n, output_device, Instant::now()) {
+                    Verdict::Fine => {}
+                    Verdict::Wait => n.playing = true,
+                    Verdict::Resume => {
+                        n.playing = true;
+                        let _ = session.as_ref().map(|s| s.TryPlayAsync());
+                    }
+                }
+            }
             if self.settled(now.as_ref()) && self.events.send(Event::Now(now)).is_err() {
                 return;
             }
@@ -461,8 +534,8 @@ impl Remote {
 
     fn handle(&mut self, command: Command) {
         match command {
-            Command::Pause => self.paused = true,
-            Command::Open { .. } | Command::Play | Command::Next | Command::Previous => (self.paused, self.fresh) = (false, Instant::now()),
+            Command::Pause => self.vigil.wanted = false,
+            Command::Open { .. } | Command::Play | Command::Next | Command::Previous => self.vigil.start(Instant::now()),
             _ => {}
         }
         if let Command::Open { url, order, index } = command {
@@ -572,17 +645,6 @@ impl Remote {
         };
     }
 
-    /// Tidal sometimes stops at the very start of a song, for no reason. Nobody asked for that.
-    fn keep_playing(&mut self, session: Option<&Session>, now: Option<&Snapshot>) {
-        let stuck = self.opening.is_none() && !self.paused && self.fresh.elapsed() < Duration::from_secs(10);
-        if !stuck || !now.is_some_and(|n| !n.playing && n.position < 2.0) {
-            self.stopped = None;
-        } else if self.stopped.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(1500) {
-            self.stopped = None;
-            let _ = session.map(|s| s.TryPlayAsync());
-        }
-    }
-
     /// While a link is taking effect the reported track is still another one, so hold reports back.
     /// Also skips to the right track, and repairs links that fall flat: Tidal drops them while it
     /// starts up, and sometimes loads a track without playing it.
@@ -623,8 +685,10 @@ impl Remote {
             let steady = place.is_some() && place == o.seen;
             o.seen = place;
             if steady && place == Some(o.index) {
-                if s.playing || self.paused {
-                    self.fresh = Instant::now();
+                if s.playing || !self.vigil.wanted {
+                    if self.vigil.wanted {
+                        self.vigil.start(Instant::now());
+                    }
                     if let Some(session) = &session {
                         self.play_in_order(session);
                     }
@@ -659,7 +723,7 @@ impl Remote {
                 for _ in 0..back {
                     let _ = session.TrySkipPreviousAsync().and_then(|op| op.join());
                 }
-                if !s.playing && !self.paused {
+                if !s.playing && self.vigil.wanted {
                     let _ = session.TryPlayAsync();
                 }
                 o.skipped = Some(Instant::now());
@@ -1355,6 +1419,18 @@ fn app_volume(set: Option<f32>) -> Option<f32> {
     level
 }
 
+/// Identifies what the sound comes out of.
+fn output_device() -> String {
+    let find = || unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let id = devices.GetDefaultAudioEndpoint(eRender, eConsole)?.GetId()?;
+        let text = id.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id.0 as *const _));
+        windows::core::Result::Ok(text)
+    };
+    find().unwrap_or_default()
+}
+
 /// Tidal's entries in the Windows volume mixer.
 fn mixer_entries() -> Vec<ISimpleAudioVolume> {
     let find = || unsafe {
@@ -1390,6 +1466,45 @@ mod tests {
         assert_eq!(locate(&order, "Comfortably Numb", 382.0), None);
         // Right after a change Tidal still reports the previous length.
         assert_eq!(locate(&order, "Another Brick in the Wall, Pt. 1", 382.0), None);
+    }
+
+    #[test]
+    fn only_this_app_pauses() {
+        let begin = Instant::now();
+        let at = |secs: f64| begin + Duration::from_secs_f64(secs);
+        let song = |playing: bool, position: f64| Snapshot { title: "Coil".into(), playing, position, duration: 190.0, ..Default::default() };
+        let phones = || "headphones".to_string();
+        let playing = || {
+            let mut v = Vigil::default();
+            v.start(begin);
+            for i in 0..200 {
+                assert_eq!(v.look(&song(true, i as f64 / 10.0), phones, at(i as f64 / 10.0)), Verdict::Fine);
+            }
+            v
+        };
+        // Something else pauses it: play on.
+        let mut v = playing();
+        assert_eq!(v.look(&song(false, 20.0), phones, at(20.0)), Verdict::Wait);
+        assert_eq!(v.look(&song(false, 20.0), phones, at(20.3)), Verdict::Resume);
+        assert_eq!(v.look(&song(false, 20.0), phones, at(20.4)), Verdict::Wait);
+        assert_eq!(v.look(&song(true, 20.0), phones, at(20.6)), Verdict::Fine);
+        // Again at once, so somebody means it.
+        assert_eq!(v.look(&song(false, 22.0), phones, at(22.6)), Verdict::Fine);
+        assert_eq!(v.look(&song(false, 22.0), phones, at(29.0)), Verdict::Fine);
+        // Paused here.
+        let mut v = playing();
+        v.wanted = false;
+        assert_eq!(v.look(&song(false, 20.0), phones, at(25.0)), Verdict::Fine);
+        // The headphones are gone, the computer has slept, or the song is over.
+        assert_eq!(playing().look(&song(false, 20.0), || "speakers".into(), at(20.0)), Verdict::Fine);
+        assert_eq!(playing().look(&song(false, 20.0), phones, at(900.0)), Verdict::Fine);
+        assert_eq!(playing().look(&song(false, 189.0), phones, at(20.0)), Verdict::Fine);
+        // Tidal's hiccup at the start may take a moment, and the user's own Tidal is left alone.
+        let mut v = Vigil::default();
+        v.start(begin);
+        assert_eq!(v.look(&song(false, 0.0), phones, at(1.0)), Verdict::Wait);
+        assert_eq!(v.look(&song(false, 0.0), phones, at(2.6)), Verdict::Resume);
+        assert_eq!(Vigil::default().look(&song(false, 0.0), phones, at(2.6)), Verdict::Fine);
     }
 
     #[test]
@@ -1472,9 +1587,7 @@ mod tests {
             mixed: Mixed::default(),
             hold: None,
             quiet_until: Instant::now() + Duration::from_secs(7),
-            paused: false,
-            fresh: Instant::now(),
-            stopped: None,
+            vigil: Vigil::default(),
             source: String::new(),
             wanted: None,
             restore_until: Instant::now(),

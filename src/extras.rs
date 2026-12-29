@@ -188,10 +188,8 @@ impl Api {
         }
         about("Length", clock(parse_duration(a["duration"].as_str().unwrap_or(""))));
         let tags: Vec<_> = a["mediaTags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        match self.format(id).await {
-            Ok(f) => about("Format", f.full()),
-            Err(_) => about("Quality", tags.join(", ").replace('_', " ").to_lowercase()),
-        }
+        // The exact format would take asking for the music, on which Tidal pauses what plays.
+        about("Quality", tags.join(", ").replace('_', " ").to_lowercase());
         about("Rights", a["copyright"]["text"].as_str().unwrap_or("").to_string());
         let isrc = a["isrc"].as_str().unwrap_or("").to_string();
         about("ISRC", isrc.clone());

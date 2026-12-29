@@ -620,7 +620,7 @@ fn preview(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) {
         let facts = [
             ("Album", t.album.as_ref().map_or(String::new(), |a| a.name.clone())),
             ("Length", clock(t.secs)),
-            ("Format", app.format_of(t).map_or(if t.hires { "Hi-Res".into() } else { String::new() }, |f| f.quality())),
+            ("Format", app.format_of(t).map_or(t.quality().into(), |f| f.quality())),
             ("Bitrate", app.format_of(t).map_or(String::new(), |f| format!("~{} kbps", f.kbps))),
         ];
         for (name, fact) in facts.iter().filter(|f| !f.1.is_empty()) {
@@ -729,7 +729,7 @@ fn heading(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) -> u16 {
     } else {
         let more = if page.next.is_some() { "+" } else { "" };
         let secs = items().filter_map(|i| if let Item::Track(t) = i { Some(t.secs) } else { None }).sum();
-        let format = app.album_sample().and_then(|t| app.format_of(t)).map_or(String::new(), |f| format!("  ·  {}", f.quality()));
+        let format = app.album_sample().map(|t| app.format_of(t).map_or(t.quality().into(), |f| f.quality())).filter(|f| !f.is_empty()).map_or(String::new(), |f| format!("  ·  {f}"));
         format!("{}{more} tracks  ·  {}{more}{format}", items().count(), clock(secs))
     };
     text(buf, x, y + 1, w, &facts, Style::new().fg(SOFT));
@@ -940,7 +940,7 @@ fn player_bar(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) {
     };
     text(buf, x, area.y + 3, left, status, Style::new().fg(rgb(app.accent)));
     let after = if status.is_empty() { 0 } else { status.width() as u16 + 2 };
-    let format = app.shown().and_then(|t| app.format_of(t)).map_or("v now playing".into(), |f| f.quality());
+    let format = app.shown().map(|t| app.format_of(t).map_or(t.quality().into(), |f| f.quality())).filter(|f| !f.is_empty()).unwrap_or("v now playing".into());
     text(buf, x + after, area.y + 3, left.saturating_sub(after), &format, Style::new().fg(FAINT));
 
     let middle = Rect::new(area.x + third + 1, area.y + 3, area.width.saturating_sub(third + 21), 1);
@@ -997,7 +997,7 @@ fn now_playing(buf: &mut Buffer, area: Rect, app: &mut App, covered: bool) {
         tags.extend(app.liked.contains(&t.id).then_some("♥ In your tracks"));
         tags.extend(t.artists.first().is_some_and(|a| app.followed.contains(&a.id)).then_some("♥ In your artists"));
         let format = app.format_of(t).map(|f| f.full());
-        tags.extend(format.as_deref().or(t.hires.then_some("Hi-Res available")));
+        tags.extend(format.as_deref().or(Some(t.quality()).filter(|q| !q.is_empty())));
         tags.extend(t.explicit.then_some("Explicit"));
         y += 1;
         text(buf, x, y, w, &tags.join("  ·  "), Style::new().fg(accent));
@@ -1423,7 +1423,7 @@ mod tests {
         app.go(Route::Queue);
         let track = |n: u64| Track {
             id: n.to_string(), title: format!("A song with a normal title {n}"), artists: vec![Ref { id: "1".into(), name: "Some Artist".into() }],
-            album: Some(Ref { id: "2".into(), name: "An album name".into() }), cover: None, secs: 200.0, explicit: true, hires: true,
+            album: Some(Ref { id: "2".into(), name: "An album name".into() }), cover: None, secs: 200.0, explicit: true, hires: true, lossless: true,
             number: Some((1, n)), popularity: 0.5, entry: None,
         };
         app.queue = (0..2000).map(track).collect();
